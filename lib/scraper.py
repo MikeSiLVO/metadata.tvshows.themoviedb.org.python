@@ -3,6 +3,7 @@
 """Scraper entry points called by Kodi."""
 
 import json
+import os
 import re
 import time
 import unicodedata
@@ -10,17 +11,23 @@ import unicodedata
 import xbmc
 import xbmcgui
 import xbmcplugin
+import xbmcvfs
 
 from lib import art_cache, log
 from lib.artwork import set_artwork
 from lib.api import trakt
 from lib.api.fanarttv import merge_fanarttv_artwork
 from lib.api.tmdb import TmdbApi, get_image_base, _cache
-from lib.api.imdb import get_rating as imdb_rating, check_update as imdb_check
 from lib.api.trakt import get_show_rating as trakt_show, \
     get_episode_rating as trakt_episode, \
     prefetch_show_ratings as trakt_prefetch
-from lib.config import get_settings
+from lib.config import ADDON, get_settings
+
+# Kodi bundles this scraper without the module
+try:
+    from imdbratings import get_rating as imdb_rating  # pyright: ignore[reportMissingImports]
+except ImportError:
+    imdb_rating = None
 
 _NFO_TMDB = re.compile(
     r'(?:themoviedb\.org|tmdb\.org)(?:/\w{2})?/tv/(\d+)[^/]*'
@@ -52,6 +59,8 @@ _RE_PAREN_SUFFIX = re.compile(r'\s+\(([^)]+)\)?$')
 
 _FIND_SOURCES = ['imdb', 'tvdb']
 
+_OLD_IMDB_FILES = ('imdb_ratings.db', 'imdb_ratings.db.tmp')
+
 
 _active_show = ''
 
@@ -63,6 +72,18 @@ def _clear_in_memory_caches():
     _cache.clear()
     trakt._cached_shows.clear()
     trakt._episode_cache.clear()
+
+
+def _remove_old_imdb_store():
+    """Remove the add-on's own IMDb ratings files from its data folder."""
+    folder = xbmcvfs.translatePath(ADDON.getAddonInfo('profile'))
+    for name in _OLD_IMDB_FILES:
+        path = os.path.join(folder, name)
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError as exc:
+                log.error('cannot remove {}: {}'.format(name, exc))
 
 
 def run_action(handle, action, params):
@@ -79,15 +100,13 @@ def run_action(handle, action, params):
 
     if action != 'getartwork':
         art_cache.check_and_clear()
+    _remove_old_imdb_store()
 
     if action == 'NfoUrl':
         _nfo_url(handle, params)
         return
 
     api = TmdbApi(settings)
-
-    if settings.get('default_rating') == 'IMDb' or settings.get('imdb_anyway'):
-        imdb_check()
 
     actions = {
         'find': _find,
@@ -662,7 +681,7 @@ def _fail(handle):
 
 def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
                    ep_group_data=None):
-    """Populate a show's list item from TMDB data and the rating sources the settings enable."""
+    """Populate a show's list item from TMDB data and the enabled rating sources it can use."""
     vtag = li.getVideoInfoTag()
     name = show.get('name', '')
     original = show.get('original_name', '')
@@ -735,7 +754,7 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
         if trakt:
             vtag.setRating(trakt[0], trakt[1], 'trakt', default == 'Trakt')
 
-    if imdb_id and (default == 'IMDb' or settings.get('imdb_anyway')):
+    if imdb_id and imdb_rating and (default == 'IMDb' or settings.get('imdb_anyway')):
         imdb = imdb_rating(imdb_id)
         if imdb:
             vtag.setRating(imdb[0], imdb[1], 'imdb', default == 'IMDb')
@@ -807,7 +826,7 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
 
 def _populate_episode(li, ep, season_num, episode_num,
                       settings=None, show_imdb_id='', show=None):
-    """Populate an episode's list item from TMDB data and the rating sources the settings enable."""
+    """Populate an episode's list item from TMDB data and the enabled rating sources it can use."""
     vtag = li.getVideoInfoTag()
 
     title = ep.get('name') or 'Episode {}'.format(episode_num)
@@ -850,7 +869,7 @@ def _populate_episode(li, ep, season_num, episode_num,
                 trakt[0], trakt[1], 'trakt', default == 'Trakt',
             )
 
-    if ep_imdb_id and (default == 'IMDb' or settings.get('imdb_anyway')):
+    if ep_imdb_id and imdb_rating and (default == 'IMDb' or settings.get('imdb_anyway')):
         imdb = imdb_rating(ep_imdb_id)
         if imdb:
             vtag.setRating(imdb[0], imdb[1], 'imdb', default == 'IMDb')
