@@ -662,6 +662,7 @@ def _fail(handle):
 
 def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
                    ep_group_data=None):
+    """Populate a show's list item from TMDB data and the rating sources the settings enable."""
     vtag = li.getVideoInfoTag()
     name = show.get('name', '')
     original = show.get('original_name', '')
@@ -706,7 +707,6 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
                 studio = '{} ({})'.format(studio, origins[0])
             vtag.setStudios([studio])
 
-    # IDs
     ids = {'tmdb': str(show.get('id', ''))}
     ext = show.get('external_ids', {})
     if ext.get('imdb_id'):
@@ -720,7 +720,6 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
         guide['ep_group'] = ep_grouping
     vtag.setEpisodeGuide(json.dumps(guide))
 
-    # Ratings
     default = settings.get('default_rating', 'TMDb')
     imdb_id = ext.get('imdb_id', '')
 
@@ -741,7 +740,6 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
         if imdb:
             vtag.setRating(imdb[0], imdb[1], 'imdb', default == 'IMDb')
 
-    # Certification with US fallback
     cert_country = settings.get('cert_country', 'us').upper()
     mpaa = ''
     mpaa_us = ''
@@ -757,13 +755,11 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
         prefix = settings.get('cert_prefix', '') if settings.get('use_cert_prefix') else ''
         vtag.setMpaa('{}{}'.format(prefix, mpaa))
 
-    # Cast
     credits = show.get('credits', {})
     actors = [_make_actor(m) for m in credits.get('cast', []) if m.get('name')]
     if actors:
         vtag.setCast(actors)
 
-    # Writers (created_by + crew writers, deduplicated)
     writers = []
     seen = set()
     for creator in show.get('created_by', []):
@@ -781,7 +777,6 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
     if writers:
         vtag.setWriters(writers)
 
-    # Seasons (with overview)
     named = named_seasons or {}
     season_source = ep_group_data or show.get('seasons', [])
     for season in season_source:
@@ -798,24 +793,21 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
         except TypeError:
             vtag.addSeason(snum, sname)
 
-    # Runtime
     runtimes = show.get('episode_run_time', [])
     if runtimes:
         vtag.setDuration(runtimes[0] * 60)
 
-    # Tags
     if settings.get('keywords_as_tags'):
         kw = show.get('keywords', {}).get('results', [])
         vtag.setTags([k.get('name', '') for k in kw if k.get('name')])
 
-    # Trailer
     if settings.get('enable_trailer'):
         _set_trailer(vtag, show, settings)
 
 
 def _populate_episode(li, ep, season_num, episode_num,
                       settings=None, show_imdb_id='', show=None):
-    """Populate an episode's list item from TMDB data and the enabled rating sources it can use."""
+    """Populate an episode's list item from TMDB data and the rating sources the settings enable."""
     vtag = li.getVideoInfoTag()
 
     title = ep.get('name') or 'Episode {}'.format(episode_num)
