@@ -28,6 +28,12 @@ try:
     from imdbratings import get_rating as imdb_rating  # pyright: ignore[reportMissingImports]
 except ImportError:
     imdb_rating = None
+# a 1.0.0 copy lacks these but still has get_rating
+try:
+    from imdbratings import (  # pyright: ignore[reportMissingImports]
+        StoreError, lookup as imdb_lookup)
+except ImportError:
+    StoreError = imdb_lookup = None
 
 _NFO_TMDB = re.compile(
     r'(?:themoviedb\.org|tmdb\.org)(?:/\w{2})?/tv/(\d+)[^/]*'
@@ -60,6 +66,7 @@ _RE_PAREN_SUFFIX = re.compile(r'\s+\(([^)]+)\)?$')
 _FIND_SOURCES = ['imdb', 'tvdb']
 
 _OLD_IMDB_FILES = ('imdb_ratings.db', 'imdb_ratings.db.tmp')
+_imdb_unavailable_logged = False
 
 
 _active_show = ''
@@ -84,6 +91,21 @@ def _remove_old_imdb_store():
                 os.remove(path)
             except OSError as exc:
                 log.error('cannot remove {}: {}'.format(name, exc))
+
+
+def _get_imdb_rating(imdb_id):
+    """Get an id's IMDb rating and votes; logs once when the ratings store can't answer."""
+    global _imdb_unavailable_logged
+    if imdb_rating is None:
+        return None
+    rating = imdb_rating(imdb_id)
+    if rating is None and imdb_lookup and StoreError and not _imdb_unavailable_logged:
+        try:
+            imdb_lookup(imdb_id)
+        except StoreError as exc:
+            _imdb_unavailable_logged = True
+            log.info('IMDb ratings unavailable, adding without them: {}'.format(exc))
+    return rating
 
 
 def run_action(handle, action, params):
@@ -754,8 +776,8 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
         if trakt:
             vtag.setRating(trakt[0], trakt[1], 'trakt', default == 'Trakt')
 
-    if imdb_id and imdb_rating and (default == 'IMDb' or settings.get('imdb_anyway')):
-        imdb = imdb_rating(imdb_id)
+    if imdb_id and (default == 'IMDb' or settings.get('imdb_anyway')):
+        imdb = _get_imdb_rating(imdb_id)
         if imdb:
             vtag.setRating(imdb[0], imdb[1], 'imdb', default == 'IMDb')
 
@@ -869,8 +891,8 @@ def _populate_episode(li, ep, season_num, episode_num,
                 trakt[0], trakt[1], 'trakt', default == 'Trakt',
             )
 
-    if ep_imdb_id and imdb_rating and (default == 'IMDb' or settings.get('imdb_anyway')):
-        imdb = imdb_rating(ep_imdb_id)
+    if ep_imdb_id and (default == 'IMDb' or settings.get('imdb_anyway')):
+        imdb = _get_imdb_rating(ep_imdb_id)
         if imdb:
             vtag.setRating(imdb[0], imdb[1], 'imdb', default == 'IMDb')
 
