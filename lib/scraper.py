@@ -353,7 +353,9 @@ def _getepisodedetails(handle, api, params, settings):
 
 
 def _getartwork(handle, api, params, settings):
-    show_id = params.get('id')
+    """Get a show's artwork, reading its TMDB id from the unique ids when Kodi passes them."""
+    # the default id can be another site's, such as a TVDB id from an nfo
+    show_id = '' if params.get('uniqueIDs') else params.get('id')
     if not show_id:
         show_id, _, _ = _resolve_show_id(api, params)
     if not show_id:
