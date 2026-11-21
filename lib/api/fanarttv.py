@@ -5,7 +5,7 @@
 from urllib.parse import quote, urlencode
 
 from lib import log
-from lib.api.request import get_json
+from lib.api.request import get_optional_json
 from lib.config import API_HEADERS, FANARTTV_BASE, FANARTTV_KEY, FANARTTV_MAPPING
 
 
@@ -21,10 +21,10 @@ def merge_fanarttv_artwork(show_info, settings):
         return
 
     data = _fetch(tvdb_id, settings.get('fanarttv_clientkey', ''))
+    show_info['_fanarttv_merged'] = True
     if not data:
         return
 
-    show_info['_fanarttv_merged'] = True
     user_lang = settings['lang_images'][:2].lower()
     seasons = show_info.get('seasons', [])
     season_map = {s.get('season_number', 0): s for s in seasons}
@@ -90,10 +90,10 @@ def _safe_url(url):
 
 
 def _fetch(tvdb_id, client_key):
-    """Fetch the art listing for a show, or None if it has none or the request failed."""
+    """Fetch the art listing for a show, or None if it has none or on a permanent failure."""
     params = {'api_key': FANARTTV_KEY}
     if client_key:
         params['client_key'] = client_key
     url = '{}/tv/{}?{}'.format(FANARTTV_BASE, tvdb_id, urlencode(params))
     log.debug('Fanart.tv GET /tv/{}'.format(tvdb_id))
-    return get_json(url, API_HEADERS, 'Fanart.tv GET /tv/{}'.format(tvdb_id))
+    return get_optional_json(url, API_HEADERS, 'Fanart.tv GET /tv/{}'.format(tvdb_id))

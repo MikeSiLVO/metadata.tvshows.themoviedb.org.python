@@ -17,6 +17,7 @@ from lib import art_cache, log
 from lib.artwork import set_artwork
 from lib.api import trakt
 from lib.api.fanarttv import merge_fanarttv_artwork
+from lib.api.request import RequestFailed
 from lib.api.tmdb import TmdbApi, get_image_base, _cache
 from lib.api.trakt import get_show_rating as trakt_show, \
     get_episode_rating as trakt_episode, \
@@ -64,6 +65,7 @@ _SEARCH_TVDB = re.compile(r'^tvdb/(\d+)$', re.IGNORECASE)
 _RE_PAREN_SUFFIX = re.compile(r'\s+\(([^)]+)\)?$')
 
 _FIND_SOURCES = ['imdb', 'tvdb']
+_LISTING_ACTIONS = ('find', 'getepisodelist', 'NfoUrl')
 
 _OLD_IMDB_FILES = ('imdb_ratings.db', 'imdb_ratings.db.tmp')
 _imdb_unavailable_logged = False
@@ -109,7 +111,7 @@ def _get_imdb_rating(imdb_id):
 
 
 def run_action(handle, action, params):
-    """Dispatch a Kodi scraper action."""
+    """Dispatch a Kodi scraper action, failing the call on a RequestFailed."""
     global _last_activity
     now = time.time()
     if _last_activity and now - _last_activity > _IDLE_TTL:
@@ -124,12 +126,6 @@ def run_action(handle, action, params):
         art_cache.check_and_clear()
     _remove_old_imdb_store()
 
-    if action == 'NfoUrl':
-        _nfo_url(handle, params)
-        return
-
-    api = TmdbApi(settings)
-
     actions = {
         'find': _find,
         'getdetails': _getdetails,
@@ -137,13 +133,23 @@ def run_action(handle, action, params):
         'getepisodedetails': _getepisodedetails,
         'getartwork': _getartwork,
     }
-    func = actions.get(action)
-    if func:
-        log.debug('action={} cache={}'.format(action, len(_cache)))
-        func(handle, api, params, settings)
-    else:
-        log.info('unknown action: {}'.format(action))
-        xbmcplugin.endOfDirectory(handle)
+    try:
+        if action == 'NfoUrl':
+            _nfo_url(handle, params)
+            return
+        func = actions.get(action)
+        if func:
+            log.debug('action={} cache={}'.format(action, len(_cache)))
+            func(handle, TmdbApi(settings), params, settings)
+        else:
+            log.info('unknown action: {}'.format(action))
+            xbmcplugin.endOfDirectory(handle)
+    except RequestFailed:
+        log.info('{} failed'.format(action))
+        if action in _LISTING_ACTIONS:
+            xbmcplugin.endOfDirectory(handle, succeeded=False)
+        else:
+            _fail(handle)
 
 
 def _evict_previous_show(cache, new_show_id):
@@ -621,6 +627,7 @@ def _apply_episode_grouping(api, group_id, episodes):
     """Remap episode numbers per episode group ordering."""
     group = api.get_episode_group(group_id)
     if not group:
+        log.info('episode group {} not found, episodes in aired order'.format(group_id))
         return episodes
 
     remapped = {}

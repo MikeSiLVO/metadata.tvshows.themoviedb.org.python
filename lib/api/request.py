@@ -18,8 +18,16 @@ _MAX_RETRY_AFTER = 10
 _GZIP_MAGIC = b'\x1f\x8b'
 
 
+class RequestFailed(Exception):
+    """A failed request; permanent for a 4xx other than 429, which no retry fixes."""
+
+    def __init__(self, message, permanent=False):
+        super().__init__(message)
+        self.permanent = permanent
+
+
 def get_json(url, headers, label):
-    """GET parsed JSON, or None for a 404 or failure; retries once, except a 4xx other than 429."""
+    """GET parsed JSON, or None for a 404; raises RequestFailed after a retry where one helps."""
     for attempt in (1, 2):
         try:
             with urlopen(Request(url, headers=headers), timeout=_TIMEOUT) as resp:
@@ -43,7 +51,17 @@ def get_json(url, headers, label):
             if not xbmc.Monitor().waitForAbort(pause):
                 continue
         log.error('{} failed: {}'.format(label, reason))
-        return None
+        raise RequestFailed('{} failed: {}'.format(label, reason), permanent=not retry)
+
+
+def get_optional_json(url, headers, label):
+    """GET parsed JSON like get_json, but None as well for a permanent failure."""
+    try:
+        return get_json(url, headers, label)
+    except RequestFailed as exc:
+        if exc.permanent:
+            return None
+        raise
 
 
 def _decode(raw, encoding):

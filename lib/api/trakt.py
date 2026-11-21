@@ -6,7 +6,7 @@ from collections import OrderedDict
 from urllib.parse import urlencode
 
 from lib import log
-from lib.api.request import get_json
+from lib.api.request import RequestFailed, get_optional_json
 from lib.config import API_HEADERS, CACHE_LIMIT, TRAKT_CLIENTID
 
 _BASE = 'https://api.trakt.tv'
@@ -56,7 +56,7 @@ def prefetch_season_ratings(imdb_id, season):
 
 
 def prefetch_show_ratings(imdb_id, season_nums):
-    """Prefetch Trakt episode ratings for all given seasons."""
+    """Prefetch Trakt episode ratings for all given seasons, stopping at the first failure."""
     if imdb_id in _cached_shows:
         _cached_shows.move_to_end(imdb_id)
         return
@@ -68,8 +68,12 @@ def prefetch_show_ratings(imdb_id, season_nums):
             del _episode_cache[k]
 
     _cached_shows[imdb_id] = True
-    for s in season_nums:
-        prefetch_season_ratings(imdb_id, s)
+    try:
+        for s in season_nums:
+            prefetch_season_ratings(imdb_id, s)
+    except RequestFailed:
+        # each episode asks for its own rating instead
+        return
 
 
 def get_episode_rating(imdb_id, season, episode):
@@ -93,9 +97,9 @@ def get_episode_rating(imdb_id, season, episode):
 
 
 def _get(path, params=None):
-    """GET a Trakt endpoint, returning parsed JSON or None if it failed."""
+    """GET a Trakt endpoint, returning parsed JSON, or None for a 404 or a permanent failure."""
     url = '{}{}'.format(_BASE, path)
     if params:
         url = '{}?{}'.format(url, urlencode(params))
     log.debug('Trakt GET {}'.format(path))
-    return get_json(url, _HEADERS, 'Trakt GET {}'.format(path))
+    return get_optional_json(url, _HEADERS, 'Trakt GET {}'.format(path))
