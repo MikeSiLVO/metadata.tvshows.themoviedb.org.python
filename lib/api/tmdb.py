@@ -6,7 +6,7 @@ from collections import OrderedDict
 from urllib.parse import urlencode
 
 from lib import log
-from lib.api.request import get_json
+from lib.api.request import RequestFailed, get_json
 from lib.config import API_HEADERS, CACHE_LIMIT, TMDB_API_KEY
 
 _BASE = 'https://api.themoviedb.org/3'
@@ -22,12 +22,15 @@ _img_base = ''
 
 
 def get_image_base():
-    """Image base URL from /configuration, fetched once per session."""
+    """Image base URL from /configuration once per session, or TMDB's documented one on failure."""
     global _img_base
     if not _img_base:
         url = '{}{}?{}'.format(_BASE, '/configuration',
                                urlencode({'api_key': TMDB_API_KEY}))
-        data = get_json(url, _HEADERS, 'TMDB GET /configuration') or {}
+        try:
+            data = get_json(url, _HEADERS, 'TMDB GET /configuration') or {}
+        except RequestFailed:
+            data = {}
         _img_base = ((data.get('images') or {}).get('secure_base_url')
                      or 'https://image.tmdb.org/t/p/')
         log.debug('TMDB image base: {}'.format(_img_base))
@@ -250,7 +253,10 @@ class TmdbApi:
                 'append_to_response': ','.join(appends),
                 'include_image_language': self._img_lang,
             }
-            data = self._get('/tv/{}'.format(show_id), params)
+            try:
+                data = self._get('/tv/{}'.format(show_id), params)
+            except RequestFailed:
+                data = None
 
             for snum, en, base in batch:
                 ep = dict(base)
@@ -334,7 +340,7 @@ class TmdbApi:
         return self._get('/tv/episode_group/{}'.format(group_id), {})
 
     def _get(self, path, params):
-        """GET a TMDB endpoint, returning parsed JSON or None if it failed."""
+        """GET a TMDB endpoint, returning parsed JSON, or None for a 404; raises RequestFailed."""
         query = dict(params, api_key=TMDB_API_KEY)
         url = '{}{}?{}'.format(_BASE, path, urlencode(query))
         log.debug('TMDB GET {}'.format(path))

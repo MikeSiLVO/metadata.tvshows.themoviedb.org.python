@@ -3,6 +3,7 @@
 """Scraper entry points called by Kodi."""
 
 import json
+import os
 import re
 import time
 import unicodedata
@@ -10,17 +11,30 @@ import unicodedata
 import xbmc
 import xbmcgui
 import xbmcplugin
+import xbmcvfs
 
 from lib import art_cache, log
 from lib.artwork import set_artwork
 from lib.api import trakt
 from lib.api.fanarttv import merge_fanarttv_artwork
+from lib.api.request import RequestFailed
 from lib.api.tmdb import TmdbApi, get_image_base, _cache
-from lib.api.imdb import get_rating as imdb_rating, check_update as imdb_check
 from lib.api.trakt import get_show_rating as trakt_show, \
     get_episode_rating as trakt_episode, \
     prefetch_show_ratings as trakt_prefetch
-from lib.config import get_settings
+from lib.config import ADDON, get_settings
+
+# Kodi bundles this scraper without the module
+try:
+    from imdbratings import get_rating as imdb_rating  # pyright: ignore[reportMissingImports]
+except ImportError:
+    imdb_rating = None
+# a 1.0.0 copy lacks these but still has get_rating
+try:
+    from imdbratings import (  # pyright: ignore[reportMissingImports]
+        StoreError, lookup as imdb_lookup)
+except ImportError:
+    StoreError = imdb_lookup = None
 
 _NFO_TMDB = re.compile(
     r'(?:themoviedb\.org|tmdb\.org)(?:/\w{2})?/tv/(\d+)[^/]*'
@@ -51,6 +65,10 @@ _SEARCH_TVDB = re.compile(r'^tvdb/(\d+)$', re.IGNORECASE)
 _RE_PAREN_SUFFIX = re.compile(r'\s+\(([^)]+)\)?$')
 
 _FIND_SOURCES = ['imdb', 'tvdb']
+_LISTING_ACTIONS = ('find', 'getepisodelist', 'NfoUrl')
+
+_OLD_IMDB_FILES = ('imdb_ratings.db', 'imdb_ratings.db.tmp')
+_imdb_unavailable_logged = False
 
 
 _active_show = ''
@@ -65,8 +83,35 @@ def _clear_in_memory_caches():
     trakt._episode_cache.clear()
 
 
+def _remove_old_imdb_store():
+    """Remove the add-on's own IMDb ratings files from its data folder."""
+    folder = xbmcvfs.translatePath(ADDON.getAddonInfo('profile'))
+    for name in _OLD_IMDB_FILES:
+        path = os.path.join(folder, name)
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError as exc:
+                log.error('cannot remove {}: {}'.format(name, exc))
+
+
+def _get_imdb_rating(imdb_id):
+    """Get an id's IMDb rating and votes; logs once when the ratings store can't answer."""
+    global _imdb_unavailable_logged
+    if imdb_rating is None:
+        return None
+    rating = imdb_rating(imdb_id)
+    if rating is None and imdb_lookup and StoreError and not _imdb_unavailable_logged:
+        try:
+            imdb_lookup(imdb_id)
+        except StoreError as exc:
+            _imdb_unavailable_logged = True
+            log.info('IMDb ratings unavailable, adding without them: {}'.format(exc))
+    return rating
+
+
 def run_action(handle, action, params):
-    """Dispatch a Kodi scraper action."""
+    """Dispatch a Kodi scraper action, failing the call on a RequestFailed."""
     global _last_activity
     now = time.time()
     if _last_activity and now - _last_activity > _IDLE_TTL:
@@ -79,15 +124,7 @@ def run_action(handle, action, params):
 
     if action != 'getartwork':
         art_cache.check_and_clear()
-
-    if action == 'NfoUrl':
-        _nfo_url(handle, params)
-        return
-
-    api = TmdbApi(settings)
-
-    if settings.get('default_rating') == 'IMDb' or settings.get('imdb_anyway'):
-        imdb_check()
+    _remove_old_imdb_store()
 
     actions = {
         'find': _find,
@@ -96,13 +133,23 @@ def run_action(handle, action, params):
         'getepisodedetails': _getepisodedetails,
         'getartwork': _getartwork,
     }
-    func = actions.get(action)
-    if func:
-        log.debug('action={} cache={}'.format(action, len(_cache)))
-        func(handle, api, params, settings)
-    else:
-        log.info('unknown action: {}'.format(action))
-        xbmcplugin.endOfDirectory(handle)
+    try:
+        if action == 'NfoUrl':
+            _nfo_url(handle, params)
+            return
+        func = actions.get(action)
+        if func:
+            log.debug('action={} cache={}'.format(action, len(_cache)))
+            func(handle, TmdbApi(settings), params, settings)
+        else:
+            log.info('unknown action: {}'.format(action))
+            xbmcplugin.endOfDirectory(handle)
+    except RequestFailed:
+        log.info('{} failed'.format(action))
+        if action in _LISTING_ACTIONS:
+            xbmcplugin.endOfDirectory(handle, succeeded=False)
+        else:
+            _fail(handle)
 
 
 def _evict_previous_show(cache, new_show_id):
@@ -274,6 +321,7 @@ def _getepisodelist(handle, api, params, settings):
 
 
 def _getepisodedetails(handle, api, params, settings):
+    """Get an episode's details, fetching the show for its season regulars and IMDb id."""
     url = params.get('url', '')
     parts = url.split('/')
     if len(parts) < 3:
@@ -292,7 +340,6 @@ def _getepisodedetails(handle, api, params, settings):
         _fail(handle)
         return
 
-    # Show's IMDB ID needed for Trakt episode ratings
     show = api.get_show_details(show_id)
     show_imdb_id = ''
     if show:
@@ -300,13 +347,15 @@ def _getepisodedetails(handle, api, params, settings):
 
     li = xbmcgui.ListItem(ep.get('name', ''), offscreen=True)
     _populate_episode(
-        li, ep, season_num, episode_num, settings, show_imdb_id
+        li, ep, season_num, episode_num, settings, show_imdb_id, show
     )
     xbmcplugin.setResolvedUrl(handle, True, li)
 
 
 def _getartwork(handle, api, params, settings):
-    show_id = params.get('id')
+    """Get a show's artwork, reading its TMDB id from the unique ids when Kodi passes them."""
+    # the default id can be another site's, such as a TVDB id from an nfo
+    show_id = '' if params.get('uniqueIDs') else params.get('id')
     if not show_id:
         show_id, _, _ = _resolve_show_id(api, params)
     if not show_id:
@@ -580,6 +629,7 @@ def _apply_episode_grouping(api, group_id, episodes):
     """Remap episode numbers per episode group ordering."""
     group = api.get_episode_group(group_id)
     if not group:
+        log.info('episode group {} not found, episodes in aired order'.format(group_id))
         return episodes
 
     remapped = {}
@@ -630,6 +680,19 @@ def _make_actor(member):
     )
 
 
+def _episode_cast(ep, show, season_num):
+    """Season regulars then guests, regulars as in the show cast so Kodi's merge drops repeats."""
+    show = show or {}
+    season = next((s for s in show.get('seasons', [])
+                   if s.get('season_number') == season_num), {})
+    names = {m.get('name') for m in season.get('credits', {}).get('cast', [])}
+    members = [m for m in show.get('credits', {}).get('cast', []) if m.get('name') in names]
+    regulars = {m['name'] for m in members}
+    members += [g for g in ep.get('guest_stars', [])
+                if g.get('name') and g['name'] not in regulars]
+    return [_make_actor(dict(m, order=i)) for i, m in enumerate(members)]
+
+
 def _clean_plot(text):
     """Convert HTML formatting to Kodi tags, strip remaining HTML."""
     if not text:
@@ -649,6 +712,7 @@ def _fail(handle):
 
 def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
                    ep_group_data=None):
+    """Populate a show's list item from TMDB data and the enabled rating sources it can use."""
     vtag = li.getVideoInfoTag()
     name = show.get('name', '')
     original = show.get('original_name', '')
@@ -693,7 +757,6 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
                 studio = '{} ({})'.format(studio, origins[0])
             vtag.setStudios([studio])
 
-    # IDs
     ids = {'tmdb': str(show.get('id', ''))}
     ext = show.get('external_ids', {})
     if ext.get('imdb_id'):
@@ -707,7 +770,6 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
         guide['ep_group'] = ep_grouping
     vtag.setEpisodeGuide(json.dumps(guide))
 
-    # Ratings
     default = settings.get('default_rating', 'TMDb')
     imdb_id = ext.get('imdb_id', '')
 
@@ -724,11 +786,10 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
             vtag.setRating(trakt[0], trakt[1], 'trakt', default == 'Trakt')
 
     if imdb_id and (default == 'IMDb' or settings.get('imdb_anyway')):
-        imdb = imdb_rating(imdb_id)
+        imdb = _get_imdb_rating(imdb_id)
         if imdb:
             vtag.setRating(imdb[0], imdb[1], 'imdb', default == 'IMDb')
 
-    # Certification with US fallback
     cert_country = settings.get('cert_country', 'us').upper()
     mpaa = ''
     mpaa_us = ''
@@ -744,13 +805,11 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
         prefix = settings.get('cert_prefix', '') if settings.get('use_cert_prefix') else ''
         vtag.setMpaa('{}{}'.format(prefix, mpaa))
 
-    # Cast
     credits = show.get('credits', {})
     actors = [_make_actor(m) for m in credits.get('cast', []) if m.get('name')]
     if actors:
         vtag.setCast(actors)
 
-    # Writers (created_by + crew writers, deduplicated)
     writers = []
     seen = set()
     for creator in show.get('created_by', []):
@@ -768,7 +827,6 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
     if writers:
         vtag.setWriters(writers)
 
-    # Seasons (with overview)
     named = named_seasons or {}
     season_source = ep_group_data or show.get('seasons', [])
     for season in season_source:
@@ -785,23 +843,21 @@ def _populate_show(li, show, settings, ep_grouping='', named_seasons=None,
         except TypeError:
             vtag.addSeason(snum, sname)
 
-    # Runtime
     runtimes = show.get('episode_run_time', [])
     if runtimes:
         vtag.setDuration(runtimes[0] * 60)
 
-    # Tags
     if settings.get('keywords_as_tags'):
         kw = show.get('keywords', {}).get('results', [])
         vtag.setTags([k.get('name', '') for k in kw if k.get('name')])
 
-    # Trailer
     if settings.get('enable_trailer'):
         _set_trailer(vtag, show, settings)
 
 
 def _populate_episode(li, ep, season_num, episode_num,
-                      settings=None, show_imdb_id=''):
+                      settings=None, show_imdb_id='', show=None):
+    """Populate an episode's list item from TMDB data and the enabled rating sources it can use."""
     vtag = li.getVideoInfoTag()
 
     title = ep.get('name') or 'Episode {}'.format(episode_num)
@@ -815,7 +871,6 @@ def _populate_episode(li, ep, season_num, episode_num,
     vtag.setPremiered(ep.get('air_date', ''))
     vtag.setMediaType('episode')
 
-    # Episode IDs
     ep_ids = {}
     ep_tmdb_id = ep.get('id')
     if ep_tmdb_id:
@@ -827,7 +882,6 @@ def _populate_episode(li, ep, season_num, episode_num,
         ep_ids['tvdb'] = str(ext['tvdb_id'])
     vtag.setUniqueIDs(ep_ids, 'tmdb')
 
-    # Ratings
     settings = settings or {}
     default = settings.get('default_rating', 'TMDb')
     ep_imdb_id = ext.get('imdb_id', '')
@@ -839,7 +893,6 @@ def _populate_episode(li, ep, season_num, episode_num,
             'tmdb', default == 'TMDb',
         )
 
-    # Trakt uses show IMDB ID, not episode IMDB ID
     if show_imdb_id and (default == 'Trakt' or settings.get('trakt_anyway')):
         trakt = trakt_episode(show_imdb_id, season_num, episode_num)
         if trakt:
@@ -848,11 +901,10 @@ def _populate_episode(li, ep, season_num, episode_num,
             )
 
     if ep_imdb_id and (default == 'IMDb' or settings.get('imdb_anyway')):
-        imdb = imdb_rating(ep_imdb_id)
+        imdb = _get_imdb_rating(ep_imdb_id)
         if imdb:
             vtag.setRating(imdb[0], imdb[1], 'imdb', default == 'IMDb')
 
-    # Stills
     img_base = get_image_base()
     for still in ep.get('images', {}).get('stills', []):
         path = still.get('file_path')
@@ -863,7 +915,6 @@ def _populate_episode(li, ep, season_num, episode_num,
                 preview='{}w780{}'.format(img_base, path),
             )
 
-    # Crew (deduplicated, matching show-level pattern)
     crew = ep.get('crew', [])
     directors = []
     writers = []
@@ -889,8 +940,7 @@ def _populate_episode(li, ep, season_num, episode_num,
     if runtime:
         vtag.setDuration(runtime * 60)
 
-    # Kodi merges show cast into every episode, regulars already there
-    cast = [_make_actor(g) for g in ep.get('guest_stars', []) if g.get('name')]
+    cast = _episode_cast(ep, show, season_num)
     if cast:
         vtag.setCast(cast)
 
